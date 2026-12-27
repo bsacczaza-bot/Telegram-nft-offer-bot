@@ -1,39 +1,53 @@
+
 import fs from "node:fs";
 
-const ENV_FILE = ".env";
+function loadEnv() {
+  if (!fs.existsSync(".env")) return;
 
-if (fs.existsSync(ENV_FILE)) {
-  const env = fs.readFileSync(ENV_FILE, "utf8");
+  for (const line of fs.readFileSync(".env", "utf8").split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (!trimmed || trimmed.startsWith("#")) continue;
 
-  for (const line of env.split(/\r?\n/)) {
-    const [key, ...values] = line.split("=");
-    if (key && values.length) {
-      process.env[key.trim()] = values.join("=").trim();
-    }
+    const index = trimmed.indexOf("=");
+    if (index < 0) continue;
+
+    const key = trimmed.slice(0, index).trim();
+    const value = trimmed.slice(index + 1).trim();
+
+    if (key) process.env[key] = value;
   }
 }
 
+loadEnv();
+
 const TOKEN = process.env.BOT_TOKEN;
 const ADMIN_IDS = (process.env.ADMIN_IDS || "")
-  .split(",")
-  .map(id => id.trim())
-  .filter(Boolean);
+  .split(",").map(x => x.trim()).filter(Boolean);
 
 if (!TOKEN || ADMIN_IDS.length !== 2) {
   throw new Error("Проверь BOT_TOKEN и ADMIN_IDS в .env");
 }
 
 const API = `https://api.telegram.org/bot${TOKEN}`;
-const OFFERS_FILE = "offers.json";
-const OFFERS = fs.existsSync(OFFERS_FILE)
-  ? JSON.parse(fs.readFileSync(OFFERS_FILE, "utf8"))
-  : {};
+const FILE = "offers.json";
 
-function saveOffers() {
-  fs.writeFileSync(OFFERS_FILE, JSON.stringify(OFFERS, null, 2));
+let offers = {};
+
+if (fs.existsSync(FILE)) {
+  try {
+    offers = JSON.parse(fs.readFileSync(FILE, "utf8"));
+  } catch {
+    offers = {};
+  }
 }
 
-async function telegram(method, data = {}) {
+function save() {
+  fs.writeFileSync(FILE, JSON.stringify(offers, null, 2));
+}
+
+const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+
+async function tg(method, data = {}) {
   const response = await fetch(`${API}/${method}`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
@@ -43,185 +57,274 @@ async function telegram(method, data = {}) {
   const result = await response.json();
 
   if (!result.ok) {
-    console.error(`Telegram API error (${method}):`, result.description);
+    console.error(method, result.description);
   }
 
   return result;
 }
 
-function isAdmin(userId) {
-  return ADMIN_IDS.includes(String(userId));
+function isAdmin(id) {
+  return ADMIN_IDS.includes(String(id));
+}
+
+function escapeHTML(value) {
+  return String(value).replace(/[&<>"']/g, char => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;"
+  })[char]);
+}
+
+function remaining(expiresAt) {
+  const ms = Math.max(0, expiresAt - Date.now());
+  const hours = Math.floor(ms / 3600000);
+  const minutes = Math.floor((ms % 3600000) / 60000);
+
+  return `${hours} ч ${String(minutes).padStart(2, "0")} мин`;
+}
+
+function offerText(offer) {
+  return (
+    `🎁 <b>Предложение</b>\n\n` +
+    `<a href="${escapeHTML(offer.nftLink)}">Открыть подарок</a>\n\n` +
+    `${escapeHTML(offer.username)} предлагает вам ` +
+    `<b>${offer.stars} звёзд</b> за подарок ` +
+    `<b>${escapeHTML(offer.nftName)}</b>\n\n` +
+    `Предложение действует ещё ${remaining(offer.expiresAt)}`
+  );
+}
+
+function offerKeyboard(key) {
+  return {
+    inline_keyboard: [[
+      { text: "✓ Принять", callback_data: `accept:${key}` },
+      { text: "✕ Отклонить", callback_data: `reject:${key}` }
+    ]]
+  };
+}
+
+async function sendBusiness(connectionId, chatId, text, extra = {}) {
+  return tg("sendMessage", {
+    business_connection_id: connectionId,
+    chat_id: chatId,
+    text,
+    ...extra
+  });
 }
 
 async function handleMessage(message) {
-  if (!message?.text) return;
+  if (!message?.text || !message.business_connection_id) return;
+  if (message.from?.is_bot) return;
 
-  const parts = message.text.trim().split(/\s+/);
-  const command = parts[0].split("@")[0];
+  const connectionId = message.business_connection_id;
+  const chatId = message.chat.id;
 
-  if (command === "/start") {
-    await telegram("sendMessage", {
-      chat_id: message.chat.id,
-      text: "Бот предложений NFT запущен."
-    });
-    return;
-  }
-
-  if (command !== "/price") return;
+  const command = message.text.trim().split(/\s+/);
+  if (command[0].split("@")[0] !== "/price") return;
 
   if (!isAdmin(message.from.id)) {
-    await telegram("sendMessage", {
-      chat_id: message.chat.id,
-      text: "У вас нет доступа."
-    });
+    await sendBusiness(connectionId, chatId, "У вас нет доступа.");
     return;
   }
 
-  if (parts.length !== 3) {
-    await telegram("sendMessage", {
-      chat_id: message.chat.id,
-      text: "Использование: /price ссылка_на_NFT количество_звёзд"
-    });
+  if (command.length < 3) {
+    await sendBusiness(
+      connectionId,
+      chatId,
+      "Использование:\n/price ссылка_NFT количество_звёзд"
+    );
     return;
   }
 
-  const [_, nftLink, starsText] = parts;
-  const stars = Number(starsText);
+  const nftLink = command[1];
+  const stars = Number(command[2]);
+  const nftName = command.slice(3).join(" ") || "NFT";
 
-  if (!nftLink.startsWith("https://") || !Number.isInteger(stars) || stars <= 0) {
-    await telegram("sendMessage", {
-      chat_id: message.chat.id,
-      text: "Укажи корректную HTTPS-ссылку и положительное число звёзд."
-    });
+  let parsedUrl;
+  try {
+    parsedUrl = new URL(nftLink);
+  } catch {
+    await sendBusiness(connectionId, chatId, "Некорректная ссылка.");
+    return;
+  }
+
+  if (parsedUrl.protocol !== "https:" ||
+      !Number.isSafeInteger(stars) || stars <= 0) {
+    await sendBusiness(connectionId, chatId, "Проверь ссылку и количество звёзд.");
     return;
   }
 
   const username = message.from.username
     ? `@${message.from.username}`
-    : "Пользователь";
+    : message.from.first_name || "Пользователь";
 
+  const key = `${connectionId}_${chatId}_${Date.now()}`;
   const expiresAt = Date.now() + 24 * 60 * 60 * 1000;
 
-  const text =
-    `🎁 <b>Предложение</b>\n\n` +
-    `<a href="${nftLink}">Открыть подарок</a>\n\n` +
-    `${username} предлагает вам <b>${stars} звёзд</b> за подарок <b>NFT</b>\n\n` +
-    `Предложение действует ещё 24 ч 00 мин`;
+  const offer = {
+    connectionId,
+    chatId,
+    stars,
+    nftLink,
+    nftName,
+    username,
+    expiresAt,
+    status: "active"
+  };
 
-  const sent = await telegram("sendMessage", {
-    chat_id: message.chat.id,
-    text,
-    parse_mode: "HTML",
-    reply_markup: {
-      inline_keyboard: [[
-        { text: "✓ Принять", callback_data: "accept" },
-        { text: "✕ Отклонить", callback_data: "reject" }
-      ]]
+  const sent = await sendBusiness(
+    connectionId,
+    chatId,
+    offerText(offer),
+    {
+      parse_mode: "HTML",
+      reply_markup: offerKeyboard(key)
     }
-  });
+  );
 
-  if (sent.ok) {
-    OFFERS[`${sent.result.chat.id}:${sent.result.message_id}`] = {
-      chatId: sent.result.chat.id,
-      messageId: sent.result.message_id,
-      nftLink,
-      stars,
-      expiresAt,
-      creatorId: message.from.id
-    };
+  if (!sent.ok) return;
 
-    saveOffers();
-  }
+  offer.messageId = sent.result.message_id;
+  offers[key] = offer;
+  save();
+
+  console.log("Создано предложение:", key);
 }
 
 async function handleCallback(callback) {
-  const key = `${callback.message.chat.id}:${callback.message.message_id}`;
-  const offer = OFFERS[key];
+  const data = callback.data || "";
+  const separator = data.indexOf(":");
 
-  if (!offer) {
-    await telegram("answerCallbackQuery", {
+  if (separator < 0) return;
+
+  const action = data.slice(0, separator);
+  const key = data.slice(separator + 1);
+  const offer = offers[key];
+
+  if (!offer || offer.status !== "active") {
+    await tg("answerCallbackQuery", {
       callback_query_id: callback.id,
-      text: "Предложение не найдено."
+      text: "Предложение уже недоступно."
     });
     return;
   }
 
   if (Date.now() >= offer.expiresAt) {
-    await telegram("answerCallbackQuery", {
+    offer.status = "expired";
+    save();
+
+    await tg("answerCallbackQuery", {
       callback_query_id: callback.id,
       text: "Срок предложения истёк."
     });
-    await telegram("editMessageReplyMarkup", {
+
+    await tg("editMessageReplyMarkup", {
       chat_id: offer.chatId,
       message_id: offer.messageId,
+      business_connection_id: offer.connectionId,
       reply_markup: { inline_keyboard: [] }
     });
-    delete OFFERS[key];
-    saveOffers();
+
     return;
   }
 
-  if (callback.data === "reject") {
-    await telegram("answerCallbackQuery", {
-      callback_query_id: callback.id,
-      text: "Вы отклонили предложение."
-    });
+  if (action !== "accept" && action !== "reject") return;
 
-    await telegram("sendMessage", {
-      chat_id: callback.message.chat.id,
-      text: `Вы отказались от передачи подарка за ${offer.stars} звёзд.`
-    });
-  } else if (callback.data === "accept") {
-    await telegram("answerCallbackQuery", {
-      callback_query_id: callback.id,
-      text: "Откройте подарок по ссылке для дальнейших действий."
-    });
+  await tg("answerCallbackQuery", {
+    callback_query_id: callback.id,
+    text: action === "accept" ? "Предложение принято." : "Предложение отклонено."
+  });
 
-    await telegram("sendMessage", {
-      chat_id: callback.message.chat.id,
-      text: "Для продолжения откройте подарок в Telegram:",
-      reply_markup: {
-        inline_keyboard: [[
-          { text: "Открыть подарок", url: offer.nftLink }
-        ]]
-      }
-    });
-  }
+  offer.status = action === "accept" ? "accepted" : "rejected";
+  save();
 
-  await telegram("editMessageReplyMarkup", {
+  await tg("editMessageReplyMarkup", {
     chat_id: offer.chatId,
     message_id: offer.messageId,
+    business_connection_id: offer.connectionId,
     reply_markup: { inline_keyboard: [] }
   });
 
-  delete OFFERS[key];
-  saveOffers();
+  if (action === "reject") {
+    await sendBusiness(
+      offer.connectionId,
+      offer.chatId,
+      `Вы отказались от передачи подарка ${offer.nftName} за ${offer.stars} звёзд.`
+    );
+  } else {
+    await sendBusiness(
+      offer.connectionId,
+      offer.chatId,
+      "Предложение принято. Для дальнейших действий откройте подарок в Telegram:",
+      {
+        reply_markup: {
+          inline_keyboard: [[
+            { text: "Открыть подарок", url: offer.nftLink }
+          ]]
+        }
+      }
+    );
+  }
+}
+
+async function handleUpdate(update) {
+  if (update.business_connection) {
+    const connection = update.business_connection;
+
+    console.log(
+      "Business connection:",
+      connection.is_enabled ? "подключён" : "отключён",
+      "can_reply:",
+      connection.rights?.can_reply
+    );
+  }
+
+  if (update.business_message) {
+    await handleMessage(update.business_message);
+  }
+
+  if (update.callback_query) {
+    await handleCallback(update.callback_query);
+  }
 }
 
 async function main() {
   let offset = 0;
 
-  console.log("Бот запущен.");
+  console.log("Business bot запущен.");
 
   while (true) {
     try {
-      const result = await telegram("getUpdates", {
+      const result = await tg("getUpdates", {
         offset,
         timeout: 30,
-        allowed_updates: ["message", "callback_query"]
+        allowed_updates: [
+          "message",
+          "business_connection",
+          "business_message",
+          "callback_query"
+        ]
       });
 
-      if (!result.ok) continue;
+      if (!result.ok) {
+        await sleep(3000);
+        continue;
+      }
 
       for (const update of result.result) {
         offset = update.update_id + 1;
 
-        if (update.message) await handleMessage(update.message);
-        if (update.callback_query) await handleCallback(update.callback_query);
+        try {
+          await handleUpdate(update);
+        } catch (error) {
+          console.error("Ошибка обработки:", error);
+        }
       }
     } catch (error) {
-      console.error("Ошибка:", error.message);
-      await new Promise(resolve => setTimeout(resolve, 3000));
+      console.error("Ошибка соединения:", error);
+      await sleep(3000);
     }
   }
 }
