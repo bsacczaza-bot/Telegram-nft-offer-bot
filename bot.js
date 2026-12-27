@@ -5,16 +5,10 @@ function loadEnv() {
   if (!fs.existsSync(".env")) return;
 
   for (const line of fs.readFileSync(".env", "utf8").split(/\r?\n/)) {
-    const trimmed = line.trim();
-    if (!trimmed || trimmed.startsWith("#")) continue;
-
-    const index = trimmed.indexOf("=");
-    if (index < 0) continue;
-
-    const key = trimmed.slice(0, index).trim();
-    const value = trimmed.slice(index + 1).trim();
-
-    if (key) process.env[key] = value;
+    const s = line.trim();
+    if (!s || s.startsWith("#")) continue;
+    const i = s.indexOf("=");
+    if (i > 0) process.env[s.slice(0, i).trim()] = s.slice(i + 1).trim();
   }
 }
 
@@ -29,23 +23,34 @@ if (!TOKEN || ADMIN_IDS.length !== 2) {
 }
 
 const API = `https://api.telegram.org/bot${TOKEN}`;
-const FILE = "offers.json";
+const OFFERS_FILE = "offers.json";
+const BUSINESS_FILE = "business.json";
 
-let offers = {};
-
-if (fs.existsSync(FILE)) {
+function readJSON(file) {
+  if (!fs.existsSync(file)) {
+    fs.writeFileSync(file, "{}");
+    return {};
+  }
   try {
-    offers = JSON.parse(fs.readFileSync(FILE, "utf8"));
+    return JSON.parse(fs.readFileSync(file, "utf8"));
   } catch {
-    offers = {};
+    return {};
   }
 }
 
-function save() {
-  fs.writeFileSync(FILE, JSON.stringify(offers, null, 2));
+let offers = readJSON(OFFERS_FILE);
+let connections = readJSON(BUSINESS_FILE);
+
+function saveOffers() {
+  fs.writeFileSync(OFFERS_FILE, JSON.stringify(offers, null, 2));
+}
+
+function saveConnections() {
+  fs.writeFileSync(BUSINESS_FILE, JSON.stringify(connections, null, 2));
 }
 
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
+const isAdmin = id => ADMIN_IDS.includes(String(id));
 
 async function tg(method, data = {}) {
   const response = await fetch(`${API}/${method}`, {
@@ -57,46 +62,69 @@ async function tg(method, data = {}) {
   const result = await response.json();
 
   if (!result.ok) {
-    console.error(method, result.description);
+    console.error(`Telegram ${method}: ${result.description}`);
   }
 
   return result;
 }
 
-function isAdmin(id) {
-  return ADMIN_IDS.includes(String(id));
+function normalize(value) {
+  return String(value || "").toLowerCase().replace(/[^a-z0-9]/g, "");
 }
 
-function escapeHTML(value) {
-  return String(value).replace(/[&<>"']/g, char => ({
-    "&": "&amp;",
-    "<": "&lt;",
-    ">": "&gt;",
-    '"': "&quot;",
-    "'": "&#39;"
-  })[char]);
+function parseGiftLink(link) {
+  const url = new URL(link);
+
+  if (url.protocol !== "https:" || url.hostname !== "t.me") {
+    throw new Error("Нужна ссылка Telegram вида https://t.me/nft/Название-номер");
+  }
+
+  const slug = url.pathname.split("/").filter(Boolean).pop() || "";
+  const match = slug.match(/^(.+)-(\d+)$/);
+
+  if (!match) {
+    throw new Error("Не удалось определить название и номер NFT из ссылки.");
+  }
+
+  return {
+    slug: match[1],
+    number: Number(match[2])
+  };
 }
 
 function remaining(expiresAt) {
   const ms = Math.max(0, expiresAt - Date.now());
-  const hours = Math.floor(ms / 3600000);
-  const minutes = Math.floor((ms % 3600000) / 60000);
-
-  return `${hours} ч ${String(minutes).padStart(2, "0")} мин`;
+  const h = Math.floor(ms / 3600000);
+  const m = Math.floor((ms % 3600000) / 60000);
+  return `${h} ч ${String(m).padStart(2, "0")} мин`;
 }
 
 function offerText(offer) {
+  let status = "";
+
+  if (offer.status === "accepted") {
+    status = "\n\nВы приняли предложение. Отправьте указанный подарок в этот Business-чат.";
+  } else if (offer.status === "completed") {
+    status = "\n\nПодарок получен. Сделка подтверждена.";
+  } else if (offer.status === "expired") {
+    status = "\n\nСрок предложения истёк.";
+  } else if (offer.status === "rejected") {
+    status = "\n\nПредложение отклонено.";
+  }
+
   return (
     `🎁 <b>Предложение</b>\n\n` +
-    `<a href="${escapeHTML(offer.nftLink)}">Открыть подарок</a>\n\n` +
-    `${escapeHTML(offer.username)} предлагает вам ` +
-    `<b>${offer.stars} звёзд</b> за подарок ` +
-    `<b>${escapeHTML(offer.nftName)}</b>\n\n` +
-    `Предложение действует ещё ${remaining(offer.expiresAt)}`
+    `<a href="${offer.link}">Открыть NFT</a>\n\n` +
+    `Предлагаемая сумма: <b>${offer.stars} звёзд</b>\n` +
+    `Подарок: <b>${offer.slug} #${offer.number}</b>\n\n` +
+    (offer.status === "pending"
+      ? `Предложение действует ещё ${remaining(offer.expiresAt)}`
+      : "") +
+    status
   );
 }
 
-function offerKeyboard(key) {
+function keyboard(key) {
   return {
     inline_keyboard: [[
       { text: "✓ Принять", callback_data: `accept:${key}` },
@@ -105,105 +133,217 @@ function offerKeyboard(key) {
   };
 }
 
-async function sendBusiness(connectionId, chatId, text, extra = {}) {
+async function businessSend(offer, text, extra = {}) {
   return tg("sendMessage", {
-    business_connection_id: connectionId,
-    chat_id: chatId,
+    business_connection_id: offer.connectionId,
+    chat_id: offer.chatId,
     text,
     ...extra
   });
 }
 
-async function handleMessage(message) {
-  if (!message?.text || !message.business_connection_id) return;
-  if (message.from?.is_bot) return;
+async function editOffer(offer) {
+  return tg("editMessageText", {
+    business_connection_id: offer.connectionId,
+    chat_id: offer.chatId,
+    message_id: offer.messageId,
+    text: offerText(offer),
+    parse_mode: "HTML",
+    reply_markup: offer.status === "pending" ? keyboard(offer.key) : {
+      inline_keyboard: []
+    }
+  });
+}
 
-  const connectionId = message.business_connection_id;
-  const chatId = message.chat.id;
+// Команда отправляется администратором в личный чат с ботом:
+// /price CHAT_ID STARS https://t.me/nft/Name-123
+async function handleAdminMessage(message) {
+  if (!message.text || !isAdmin(message.from.id)) return;
 
-  const command = message.text.trim().split(/\s+/);
-  if (command[0].split("@")[0] !== "/price") return;
+  const parts = message.text.trim().split(/\s+/);
+  const command = parts[0].split("@")[0];
 
-  if (!isAdmin(message.from.id)) {
-    await sendBusiness(connectionId, chatId, "У вас нет доступа.");
+  if (command === "/start") {
+    await tg("sendMessage", {
+      chat_id: message.chat.id,
+      text:
+        "Панель администратора.\n\n" +
+        "Команда:\n/price CHAT_ID STARS NFT_LINK\n\n" +
+        "Пример:\n/price 123456789 888 https://t.me/nft/MoonPendant-71175"
+    });
     return;
   }
 
-  if (command.length < 3) {
-    await sendBusiness(
-      connectionId,
-      chatId,
-      "Использование:\n/price ссылка_NFT количество_звёзд"
-    );
+  if (command !== "/price") return;
+
+  if (parts.length !== 4) {
+    await tg("sendMessage", {
+      chat_id: message.chat.id,
+      text: "Формат: /price CHAT_ID STARS NFT_LINK"
+    });
     return;
   }
 
-  const nftLink = command[1];
-  const stars = Number(command[2]);
-  const nftName = command.slice(3).join(" ") || "NFT";
+  const chatId = parts[1];
+  const stars = Number(parts[2]);
+  const link = parts[3];
 
-  let parsedUrl;
+  if (!/^-?\d+$/.test(chatId) || !Number.isSafeInteger(stars) || stars <= 0) {
+    await tg("sendMessage", {
+      chat_id: message.chat.id,
+      text: "Проверь CHAT_ID и количество звёзд."
+    });
+    return;
+  }
+
+  let gift;
   try {
-    parsedUrl = new URL(nftLink);
-  } catch {
-    await sendBusiness(connectionId, chatId, "Некорректная ссылка.");
+    gift = parseGiftLink(link);
+  } catch (error) {
+    await tg("sendMessage", {
+      chat_id: message.chat.id,
+      text: error.message
+    });
     return;
   }
 
-  if (parsedUrl.protocol !== "https:" ||
-      !Number.isSafeInteger(stars) || stars <= 0) {
-    await sendBusiness(connectionId, chatId, "Проверь ссылку и количество звёзд.");
+  const connection = Object.values(connections)
+    .find(c => c.is_enabled && c.rights?.can_reply && c.rights?.can_view_gifts_and_stars);
+
+  if (!connection) {
+    await tg("sendMessage", {
+      chat_id: message.chat.id,
+      text:
+        "Нет активного Business-подключения с правами can_reply " +
+        "и can_view_gifts_and_stars. Переподключи бота и выдай эти права."
+    });
     return;
   }
 
-  const username = message.from.username
-    ? `@${message.from.username}`
-    : message.from.first_name || "Пользователь";
-
-  const key = `${connectionId}_${chatId}_${Date.now()}`;
-  const expiresAt = Date.now() + 24 * 60 * 60 * 1000;
+  const key = `${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
 
   const offer = {
-    connectionId,
-    chatId,
+    key,
+    connectionId: connection.id,
+    chatId: Number(chatId),
     stars,
-    nftLink,
-    nftName,
-    username,
-    expiresAt,
-    status: "active"
+    link,
+    slug: gift.slug,
+    number: gift.number,
+    status: "pending",
+    expiresAt: Date.now() + 24 * 60 * 60 * 1000
   };
 
-  const sent = await sendBusiness(
-    connectionId,
-    chatId,
+  const sent = await businessSend(
+    offer,
     offerText(offer),
     {
       parse_mode: "HTML",
-      reply_markup: offerKeyboard(key)
+      reply_markup: keyboard(key)
     }
   );
 
-  if (!sent.ok) return;
+  if (!sent.ok) {
+    await tg("sendMessage", {
+      chat_id: message.chat.id,
+      text: "Не удалось отправить предложение. Проверь Business-права и CHAT_ID."
+    });
+    return;
+  }
 
   offer.messageId = sent.result.message_id;
   offers[key] = offer;
-  save();
+  saveOffers();
 
-  console.log("Создано предложение:", key);
+  await tg("sendMessage", {
+    chat_id: message.chat.id,
+    text: `Предложение отправлено в чат ${chatId}.`
+  });
+}
+
+async function handleBusinessMessage(message) {
+  const connectionId = message.business_connection_id;
+  if (!connectionId) return;
+
+  console.log("Business chat ID:", message.chat.id);
+
+  // Telegram присылает сервисное сообщение о полученном подарке.
+  const giftInfo = message.gift || message.unique_gift;
+  if (!giftInfo) return;
+
+  const ownedGiftId = giftInfo.owned_gift_id;
+  const gift = giftInfo.gift || {};
+  const giftName = gift.name || gift.base_name || "";
+  const giftNumber = Number(gift.number || 0);
+
+  if (!ownedGiftId) {
+    console.log("В сообщении о подарке нет owned_gift_id.");
+    return;
+  }
+
+  // Проверяем, что подарок действительно появился среди подарков Business-аккаунта.
+  const result = await tg("getBusinessAccountGifts", {
+    business_connection_id: connectionId,
+    limit: 100
+  });
+
+  if (!result.ok) return;
+
+  const received = result.result.gifts || [];
+  const owned = received.find(item => item.owned_gift_id === ownedGiftId);
+
+  if (!owned) {
+    console.log("Подарок пока не найден в списке Business-подарков.");
+    return;
+  }
+
+  const ownedData = owned.gift || {};
+  const receivedName = ownedData.name || ownedData.base_name || giftName;
+  const receivedNumber = Number(ownedData.number || giftNumber);
+
+  const matchingOffer = Object.values(offers).find(offer =>
+    offer.status === "accepted" &&
+    offer.connectionId === connectionId &&
+    Number(offer.chatId) === Number(message.chat.id) &&
+    normalize(offer.slug) === normalize(receivedName) &&
+    offer.number === receivedNumber
+  );
+
+  if (!matchingOffer) {
+    console.log("Подарок получен, но подходящее принятое предложение не найдено.");
+    return;
+  }
+
+  matchingOffer.status = "completed";
+  matchingOffer.ownedGiftId = ownedGiftId;
+  matchingOffer.receivedAt = Date.now();
+  saveOffers();
+
+  await editOffer(matchingOffer);
+
+  await businessSend(
+    matchingOffer,
+    `Подарок ${receivedName} #${receivedNumber} получен. Сделка отмечена как выполненная.\n\n` +
+    `Предложенная сумма: ${matchingOffer.stars} звёзд. Автоматическая выплата не производилась.`
+  );
+
+  for (const adminId of ADMIN_IDS) {
+    await tg("sendMessage", {
+      chat_id: adminId,
+      text:
+        `Получен NFT: ${receivedName} #${receivedNumber}\n` +
+        `От пользователя: ${message.chat.id}\n` +
+        `Предложение: ${matchingOffer.stars} звёзд.\n` +
+        `Выплата автоматически не производилась.`
+    });
+  }
 }
 
 async function handleCallback(callback) {
-  const data = callback.data || "";
-  const separator = data.indexOf(":");
-
-  if (separator < 0) return;
-
-  const action = data.slice(0, separator);
-  const key = data.slice(separator + 1);
+  const [action, key] = (callback.data || "").split(":");
   const offer = offers[key];
 
-  if (!offer || offer.status !== "active") {
+  if (!offer || offer.status !== "pending") {
     await tg("answerCallbackQuery", {
       callback_query_id: callback.id,
       text: "Предложение уже недоступно."
@@ -213,76 +353,75 @@ async function handleCallback(callback) {
 
   if (Date.now() >= offer.expiresAt) {
     offer.status = "expired";
-    save();
+    saveOffers();
+    await editOffer(offer);
 
     await tg("answerCallbackQuery", {
       callback_query_id: callback.id,
       text: "Срок предложения истёк."
     });
-
-    await tg("editMessageReplyMarkup", {
-      chat_id: offer.chatId,
-      message_id: offer.messageId,
-      business_connection_id: offer.connectionId,
-      reply_markup: { inline_keyboard: [] }
-    });
-
     return;
   }
 
-  if (action !== "accept" && action !== "reject") return;
+  if (action === "accept") {
+    offer.status = "accepted";
+    offer.acceptedAt = Date.now();
+    saveOffers();
+    await editOffer(offer);
 
-  await tg("answerCallbackQuery", {
-    callback_query_id: callback.id,
-    text: action === "accept" ? "Предложение принято." : "Предложение отклонено."
-  });
+    await businessSend(
+      offer,
+      `Вы приняли предложение.\n\n` +
+      `Отправьте подарок <b>${offer.slug} #${offer.number}</b> ` +
+      `в этот Business-чат.\n\n` +
+      `После поступления подарка бот проверит его автоматически.\n` +
+      `Предложение: ${offer.stars} звёзд. Выплата автоматически не производится.`,
+      { parse_mode: "HTML" }
+    );
 
-  offer.status = action === "accept" ? "accepted" : "rejected";
-  save();
-
-  await tg("editMessageReplyMarkup", {
-    chat_id: offer.chatId,
-    message_id: offer.messageId,
-    business_connection_id: offer.connectionId,
-    reply_markup: { inline_keyboard: [] }
-  });
+    await tg("answerCallbackQuery", {
+      callback_query_id: callback.id,
+      text: "Ожидаем поступления NFT."
+    });
+    return;
+  }
 
   if (action === "reject") {
-    await sendBusiness(
-      offer.connectionId,
-      offer.chatId,
-      `Вы отказались от передачи подарка ${offer.nftName} за ${offer.stars} звёзд.`
+    offer.status = "rejected";
+    saveOffers();
+    await editOffer(offer);
+
+    await businessSend(
+      offer,
+      `Вы отказались от предложения за ${offer.stars} звёзд.`
     );
-  } else {
-    await sendBusiness(
-      offer.connectionId,
-      offer.chatId,
-      "Предложение принято. Для дальнейших действий откройте подарок в Telegram:",
-      {
-        reply_markup: {
-          inline_keyboard: [[
-            { text: "Открыть подарок", url: offer.nftLink }
-          ]]
-        }
-      }
-    );
+
+    await tg("answerCallbackQuery", {
+      callback_query_id: callback.id,
+      text: "Предложение отклонено."
+    });
   }
 }
 
 async function handleUpdate(update) {
   if (update.business_connection) {
     const connection = update.business_connection;
+    connections[connection.id] = connection;
+    saveConnections();
 
     console.log(
       "Business connection:",
       connection.is_enabled ? "подключён" : "отключён",
-      "can_reply:",
-      connection.rights?.can_reply
+      connection.rights
     );
   }
 
+  if (update.message) {
+    await handleAdminMessage(update.message);
+  }
+
   if (update.business_message) {
-    await handleMessage(update.business_message);
+    await handleBusinessMessage(update.business_message);
   }
 
   if (update.callback_query) {
@@ -290,10 +429,29 @@ async function handleUpdate(update) {
   }
 }
 
+// Обновление таймера и автоматическое истечение предложений.
+async function updateTimers() {
+  for (const offer of Object.values(offers)) {
+    if (offer.status !== "pending") continue;
+
+    if (Date.now() >= offer.expiresAt) {
+      offer.status = "expired";
+      saveOffers();
+      await editOffer(offer);
+    } else {
+      await editOffer(offer);
+    }
+  }
+}
+
+setInterval(() => {
+  updateTimers().catch(error => console.error("Ошибка таймера:", error));
+}, 60_000);
+
 async function main() {
   let offset = 0;
 
-  console.log("Business bot запущен.");
+  console.log("Business NFT bot запущен.");
 
   while (true) {
     try {
@@ -319,7 +477,7 @@ async function main() {
         try {
           await handleUpdate(update);
         } catch (error) {
-          console.error("Ошибка обработки:", error);
+          console.error("Ошибка обновления:", error);
         }
       }
     } catch (error) {
